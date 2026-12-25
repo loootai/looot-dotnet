@@ -94,7 +94,9 @@ public sealed class LoootClient : IDisposable
         }
         else
         {
-            _http = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
+            // Recycle connections so a long-lived client picks up DNS changes.
+            var handler = new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) };
+            _http = new HttpClient(handler) { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
             _ownsHttp = true;
         }
     }
@@ -211,6 +213,7 @@ public sealed class LoootClient : IDisposable
             throw new ArgumentException("The idempotency key must be printable ASCII.", nameof(request));
         }
         object? fallback = request.Fallback is null ? null : request.Fallback.IsDefault() ? true : request.Fallback;
+        if (request.Wait is > 60) throw new ArgumentOutOfRangeException(nameof(request), request.Wait, "Wait must be at most 60 seconds.");
         var body = new RunBody
         {
             EndpointId = request.EndpointId,
@@ -296,17 +299,34 @@ public sealed class LoootClient : IDisposable
         GetAsync<RunAttempts>("/v1/runs/" + Seg(runId) + "/attempts", null, true, cancellationToken);
 
     /// <summary>
-    /// Polls GetRunAsync until the run reaches a terminal status. Bound it with the cancellation
-    /// token, for example one that cancels after two minutes.
+    /// Polls GetRunAsync until the run reaches a terminal status. Bound it with
+    /// <see cref="WaitOptions.Timeout"/> or the cancellation token. Throws a
+    /// <see cref="LoootException"/> with code "timeout" when the timeout passes, and
+    /// "invalid_response" when the answer has no status.
     /// </summary>
     public async Task<Run> WaitForRunAsync(string runId, WaitOptions? options = null, CancellationToken cancellationToken = default)
     {
         var interval = options?.Interval is { } i && i > TimeSpan.Zero ? i : TimeSpan.FromSeconds(1);
         var maxInterval = options?.MaxInterval is { } m && m > TimeSpan.Zero ? m : TimeSpan.FromSeconds(5);
+        var path = "/v1/runs/" + Seg(runId);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
         while (true)
         {
             var run = await GetRunAsync(runId, null, cancellationToken).ConfigureAwait(false);
             if (run.IsTerminal()) return run;
+            if (string.IsNullOrEmpty(run.Status))
+            {
+                throw new LoootException(200, "invalid_response", $"GET {path} returned a run with no status") { Method = "GET", Path = path };
+            }
+            if (options?.Timeout is { } limit)
+            {
+                var left = limit - clock.Elapsed;
+                if (left <= TimeSpan.Zero)
+                {
+                    throw LoootException.Transport("timeout", $"GET {path} did not reach a terminal status in time (last status: {run.Status})", "GET", path, null);
+                }
+                if (interval > left) interval = left;
+            }
             await Task.Delay(interval, cancellationToken).ConfigureAwait(false);
             interval = TimeSpan.FromTicks(Math.Min(interval.Ticks * 2, maxInterval.Ticks));
         }
@@ -363,7 +383,7 @@ public sealed class LoootClient : IDisposable
         var split = downloadPath.IndexOf('?');
         var path = split < 0 ? downloadPath : downloadPath.Substring(0, split);
         var query = split < 0 ? null : downloadPath.Substring(split + 1);
-        var raw = await SendRawAsync(HttpMethod.Get, path, query, null, true, null, cancellationToken).ConfigureAwait(false);
+        var raw = await SendRawAsync(HttpMethod.Get, path, query, null, true, null, cancellationToken, accept: "*/*").ConfigureAwait(false);
         return new MediaDownload(raw.Body, raw.ContentType);
     }
 
@@ -452,7 +472,7 @@ public sealed class LoootClient : IDisposable
         }
     }
 
-    private async Task<RawResponse> SendRawAsync(HttpMethod method, string path, string? query, byte[]? payload, bool auth, string? idempotencyKey, CancellationToken ct)
+    private async Task<RawResponse> SendRawAsync(HttpMethod method, string path, string? query, byte[]? payload, bool auth, string? idempotencyKey, CancellationToken ct, string accept = "application/json")
     {
         if (auth && _token.Length == 0)
         {
@@ -470,7 +490,7 @@ public sealed class LoootClient : IDisposable
             LoootException error;
             try
             {
-                using var request = BuildRequest(method, target, payload, auth, idempotencyKey);
+                using var request = BuildRequest(method, target, payload, auth, idempotencyKey, accept);
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(_timeout);
                 using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseContentRead, timeout.Token).ConfigureAwait(false);
@@ -505,10 +525,10 @@ public sealed class LoootClient : IDisposable
         }
     }
 
-    private HttpRequestMessage BuildRequest(HttpMethod method, string target, byte[]? payload, bool auth, string? idempotencyKey)
+    private HttpRequestMessage BuildRequest(HttpMethod method, string target, byte[]? payload, bool auth, string? idempotencyKey, string accept)
     {
         var request = new HttpRequestMessage(method, target);
-        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(accept));
         request.Headers.TryAddWithoutValidation("User-Agent", _userAgent);
         if (auth) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
         if (_agent.Length > 0) request.Headers.TryAddWithoutValidation("X-Looot-Agent", _agent);
@@ -539,7 +559,10 @@ public sealed class LoootClient : IDisposable
     }
 
     /// <summary>Encodes one path segment, so "a/b" or "job:x" cannot change the route.</summary>
-    private static string Seg(string value) => Uri.EscapeDataString(value ?? "");
+    /// <remarks>"." and ".." are refused: Uri resolves them, even escaped, so they would change the route.</remarks>
+    private static string Seg(string value) => value is "." or ".."
+        ? throw new ArgumentException($"\"{value}\" is not a valid id.")
+        : Uri.EscapeDataString(value ?? "");
 
     /// <summary>Builds a query string and drops null and empty values.</summary>
     internal sealed class Query

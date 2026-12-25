@@ -572,6 +572,11 @@ public sealed record WaitOptions
     public TimeSpan? Interval { get; init; }
     /// <summary>Default 5 s.</summary>
     public TimeSpan? MaxInterval { get; init; }
+    /// <summary>
+    /// How long to wait overall. When it passes, the wait throws a LoootException with code
+    /// "timeout"; the run itself goes on. Null waits until the cancellation token cancels.
+    /// </summary>
+    public TimeSpan? Timeout { get; init; }
 }
 
 // ---------- money and account ----------

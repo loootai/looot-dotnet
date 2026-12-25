@@ -31,4 +31,6 @@ pushed.
    tag, the project version and the code constant match, tests, packs, pushes to nuget.org and
    creates the GitHub release.
 
+After the first release, remove the "not on NuGet yet" note from `README.md`.
+
 A pushed NuGet version cannot be changed. Ship a new patch version instead.

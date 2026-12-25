@@ -15,6 +15,9 @@ No dependencies beyond `System.Text.Json` and `HttpClient`. Every call is async 
 dotnet add package Looot --version 0.1.0
 ```
 
+The package is not on NuGet yet. Until it is, clone this repo and run
+`dotnet add reference path/to/looot-dotnet/src/Looot/Looot.csproj`.
+
 Create an API key at [looot.ai](https://looot.ai) (Settings, API keys) and export it:
 
 ```bash
