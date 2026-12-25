@@ -226,6 +226,7 @@ public class RequestShapeTests
         Assert.Equal("/v1/runs/run_1/media", h.Requests[0].Path);
         Assert.Equal("a", h.Requests[0].Q("name"));
         Assert.Equal("Bearer test-token", h.Requests[0].Header("Authorization"));
+        Assert.Equal("*/*", h.Requests[0].Header("Accept"));
         Assert.Equal(new byte[] { 1, 2, 3 }, media.Content);
         Assert.Equal("image/png", media.ContentType);
         await Assert.ThrowsAsync<ArgumentException>(() => client.DownloadMediaAsync("https://evil.test/x"));
@@ -458,6 +459,78 @@ public class RunTests
 
         Assert.Equal("completed", run.Status);
         Assert.Equal(3, h.Requests.Count);
+    }
+
+    [Fact]
+    public async Task WaitForRun_stops_at_the_timeout_on_a_status_it_does_not_know()
+    {
+        var h = new FakeHandler().Reply(HttpStatusCode.OK, """{"runId":"r","status":"archived"}""");
+        using var client = Make.Client(h);
+
+        var ex = await Assert.ThrowsAsync<LoootException>(() => client.WaitForRunAsync("r", new WaitOptions
+        {
+            Interval = TimeSpan.FromMilliseconds(5),
+            Timeout = TimeSpan.FromMilliseconds(50),
+        }));
+
+        Assert.Equal("timeout", ex.Code);
+        Assert.Contains("archived", ex.Message);
+        Assert.True(h.Requests.Count >= 2);
+    }
+
+    [Fact]
+    public async Task WaitForRun_throws_when_the_answer_has_no_status()
+    {
+        var h = new FakeHandler().Reply(HttpStatusCode.OK, """{"runId":"r"}""");
+        using var client = Make.Client(h);
+
+        var ex = await Assert.ThrowsAsync<LoootException>(() => client.WaitForRunAsync("r"));
+
+        Assert.Equal("invalid_response", ex.Code);
+        Assert.Single(h.Requests);
+    }
+
+    [Fact]
+    public async Task AllRuns_stops_paging_when_the_caller_stops()
+    {
+        var h = new FakeHandler().Reply(HttpStatusCode.OK, """{"runs":[{"runId":"r1"},{"runId":"r2"}],"nextCursor":"more"}""");
+        using var client = Make.Client(h);
+
+        var seen = 0;
+        await foreach (var run in client.AllRunsAsync())
+        {
+            if (++seen == 2) break;
+        }
+
+        Assert.Equal(2, seen);
+        Assert.Single(h.Requests);
+    }
+
+    [Theory]
+    [InlineData(".")]
+    [InlineData("..")]
+    public async Task Dot_segments_are_refused_as_ids(string id)
+    {
+        var h = new FakeHandler().Reply(HttpStatusCode.OK, "{}");
+        using var client = Make.Client(h);
+
+        await Assert.ThrowsAsync<ArgumentException>(async () => await client.GetRunAsync(id));
+        await Assert.ThrowsAsync<ArgumentException>(async () => await client.CancelRunAsync(id));
+
+        Assert.Empty(h.Requests);
+    }
+
+    [Fact]
+    public async Task Wait_above_60_is_refused_before_sending()
+    {
+        var h = new FakeHandler().Reply(HttpStatusCode.OK, "{}");
+        using var client = Make.Client(h);
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await client.RunAsync(new RunRequest { EndpointId = "e", Wait = 61 }));
+        Assert.Empty(h.Requests);
+
+        await client.RunAsync(new RunRequest { EndpointId = "e", Wait = 60 });
+        Assert.Equal("60", h.Requests[0].Q("wait"));
     }
 }
 
@@ -808,6 +881,26 @@ public class RetryTests
     }
 
     [Fact]
+    public async Task A_timeout_is_retried_with_the_same_idempotency_key()
+    {
+        var h = new SlowHandler();
+        using var client = new LoootClient(new LoootClientOptions
+        {
+            Token = Make.Token,
+            HttpClient = new HttpClient(h),
+            Timeout = TimeSpan.FromMilliseconds(50),
+            RetryBaseDelay = TimeSpan.Zero,
+        });
+
+        var ex = await Assert.ThrowsAsync<LoootException>(() => client.RunAsync(new RunRequest { EndpointId = "e" }));
+
+        Assert.Equal("timeout", ex.Code);
+        Assert.Equal(3, h.Keys.Count);
+        Assert.Single(h.Keys.Distinct());
+        Assert.StartsWith("sdk-", h.Keys[0]);
+    }
+
+    [Fact]
     public async Task A_cancelled_token_raises_OperationCanceledException_not_LoootException()
     {
         var h = new FakeHandler().Reply(HttpStatusCode.OK, "{}");
@@ -820,8 +913,11 @@ public class RetryTests
 
     private sealed class SlowHandler : HttpMessageHandler
     {
+        public List<string> Keys { get; } = new();
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            if (request.Headers.TryGetValues("Idempotency-Key", out var keys)) Keys.AddRange(keys);
             await Task.Delay(TimeSpan.FromSeconds(30), cancellationToken);
             return new HttpResponseMessage(HttpStatusCode.OK);
         }
